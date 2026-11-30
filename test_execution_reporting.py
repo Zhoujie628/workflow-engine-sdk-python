@@ -2,16 +2,19 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import errno
 import json
 import os
+from concurrent.futures import TimeoutError as FuturesTimeout
 from pathlib import Path
 from queue import Empty
 import subprocess
 import sys
+import time
 from threading import Event, Thread
 from types import SimpleNamespace
 from uuid import uuid4
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -24,11 +27,19 @@ from workflow_engine.observation import (
     RECEIVE_WINDOW,
     SPOOL_VARIABLE,
     ExecutionReporter,
+    _Batch,
+    _Credential,
     _ProviderCredential,
+    _on_host_loop,
     default_spool,
 )
-from workflow_engine.observation_content import ContentCapture
-from workflow_engine.observation_spool import SpoolInUseError
+from workflow_engine.observation_content import (
+    ContentCapture,
+    _shrink,
+    _truncate_result_summary,
+    _truncate_summary_hint,
+)
+from workflow_engine.observation_spool import SpoolInUseError, SpoolLease
 from workflow_engine.registry.http_auth import BearerAuth, OrchestrationAccountAuth
 
 
@@ -1292,3 +1303,714 @@ def test_output_extraction_runs_on_the_writer_not_the_execution(tmp_path, monkey
     assert finished["data"]["result"]["outputs"]["conclusion"] == "fault on City1"
     assert threads == {"execution-event-spool"}, (
         f"outputs were walked on {threads}; only the writer thread may do that work")
+
+
+def _wait_for(condition, timeout):
+    """Poll a condition with a deadline; the sender thread does the work under test."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.05)
+    return condition()
+
+
+def _any_request():
+    """A request callable whose product is irrelevant: the ask fails before or despite it."""
+    return {}
+
+
+# ---------------------------------------------------------------------------
+# Content capture: what a report may say and how an oversized one is trimmed
+# ---------------------------------------------------------------------------
+
+
+def test_summary_and_task_summary_stay_empty_while_capture_is_off():
+    """Capture is off by default: no task text reaches the center behind its back."""
+    capture = ContentCapture(0)
+
+    assert capture.summary("progress text") == ""
+    assert capture.task_summary("final text") == ""
+
+
+def test_request_summary_takes_a_structured_part_as_json():
+    """A data part is the task's structured payload: it is carried as JSON text, not dropped."""
+    from a2a.types import Part
+    from google.protobuf.struct_pb2 import Value
+
+    from workflow_engine.core.models import MessageContent
+
+    capture = ContentCapture.all()
+    payload = Value()
+    payload.struct_value["title"] = "Diagnose SPN"
+    request = MessageContent(parts=(Part(data=payload),))
+
+    summary = capture.request_summary(request)
+
+    assert json.loads(summary) == {"title": "Diagnose SPN"}
+
+
+def test_outputs_accept_one_output_object_and_honour_the_whitelist():
+    """A single dict of outputs is one output set; keys outside the whitelist never travel."""
+    capture = ContentCapture(0, ("conclusion",))
+
+    selected = capture.outputs({"outputs": {"conclusion": "fault on City1", "noise": "internal detail"}})
+
+    assert selected == {"conclusion": "fault on City1"}
+
+
+def test_outputs_are_shaped_into_plain_json_the_center_can_take():
+    """Outputs become plain JSON: non-finite numbers and unreadable keys are dropped."""
+    capture = ContentCapture.all()
+
+    selected = capture.outputs({"outputs": [{
+        "ratio": 0.5,
+        "broken": float("inf"),
+        "tags": ["a", "b"],
+        "pair": ("x", "y"),
+        "nested": {"api_key": "s3cret", "port": "P1", 7: "odd"},
+    }]})
+
+    assert selected["ratio"] == 0.5
+    assert "broken" not in selected, "a non-finite number is not JSON"
+    assert selected["tags"] == ["a", "b"] and selected["pair"] == ["x", "y"]
+    assert selected["nested"] == {"port": "P1"}, "credential names and non-string keys never travel"
+
+
+def test_outputs_drop_structures_nested_deeper_than_the_cap():
+    """A structure nested deeper than the cap is cut rather than walked to exhaustion."""
+    capture = ContentCapture.all()
+    deep = {"leaf": "value"}
+    for _ in range(capture.MAX_OUTPUT_DEPTH):
+        deep = {"n": deep}
+
+    selected = capture.outputs({"outputs": [{"deep": deep}]})
+
+    node = selected["deep"]
+    while "n" in node:
+        node = node["n"]
+    assert node == {}, "the deepest nesting is cut; the leaf is never reached"
+
+
+def test_shrink_removes_content_in_the_order_an_operator_needs_it_longest():
+    """The documented order: bulky output, over-long summary, outputs, result summary, hint."""
+    capture = ContentCapture.all()
+    data = {"result": {
+        "outputs": {"bulk": "y" * (capture.BULK_OUTPUT_LENGTH + 1), "keep": "kept value"},
+        "summary": "s" * (capture.SUMMARY_LIMIT + 1),
+    }, "summary": "hint" * 100}
+
+    assert _shrink(data), "the bulky output goes first"
+    assert "bulk" not in data["result"]["outputs"] and data["result"]["outputs"]["keep"] == "kept value"
+    assert _shrink(data), "then an over-long summary is shortened, not dropped"
+    assert len(data["result"]["summary"]) == capture.SUMMARY_LIMIT
+    assert _shrink(data), "then what is left of the outputs goes"
+    assert "outputs" not in data["result"]
+    assert _shrink(data), "then the result summary goes"
+    assert "summary" not in data["result"]
+    assert _shrink(data), "then the top-level hint is shortened before it is dropped"
+    assert len(data["summary"]) == capture.SUMMARY_HINT_LENGTH
+    assert _shrink(data)
+    assert "summary" not in data
+    assert not _shrink(data), "nothing is left to remove"
+
+
+def test_the_fallback_truncates_a_result_summary_to_an_operable_hint():
+    """The fallback keeps a readable trace of a result summary before giving the field up."""
+    data = {"result": {"summary": "s" * (2 * ContentCapture.SUMMARY_HINT_LENGTH)}}
+
+    _truncate_result_summary(data)
+
+    assert len(data["result"]["summary"]) == ContentCapture.SUMMARY_HINT_LENGTH
+
+
+def test_the_fallback_truncates_the_top_level_summary_to_an_operable_hint():
+    """The fallback keeps a readable trace of the top-level summary before giving the field up."""
+    data = {"summary": "s" * (2 * ContentCapture.SUMMARY_HINT_LENGTH)}
+
+    _truncate_summary_hint(data)
+
+    assert len(data["summary"]) == ContentCapture.SUMMARY_HINT_LENGTH
+
+
+def test_encode_warns_when_identity_alone_exceeds_the_event_limit():
+    """Content is given up before identity, but identity is never dropped: the host is warned."""
+    from loguru import logger
+
+    capture = ContentCapture.all()
+    event = {
+        "specversion": "1.0", "id": "event-1", "source": SOURCE,
+        "type": PREFIX + "task.finished.v1", "subject": "execution-1", "seq": "7",
+        "datacontenttype": "application/json",
+        "data": {"task_id": "task-1", "outcome": "succeeded",
+                 "step_ref": "b" * 70_000,  # a defect grew an identity field past the limit
+                 "result": {"outputs": {"conclusion": "fault on City1"}, "summary": "z" * 3000},
+                 "summary": "hint" * 200},
+    }
+    messages = []
+    sink = logger.add(messages.append, format="{message}")
+    try:
+        payload = capture.encode(event)
+    finally:
+        logger.remove(sink)
+
+    assert any("exceeds" in message for message in messages), \
+        "the host maintainer is told the event still does not fit"
+    data = json.loads(payload)["data"]
+    assert data["task_id"] == "task-1" and data["outcome"] == "succeeded"
+    assert "result" not in data and "summary" not in data, "content gives way before identity"
+
+
+# ---------------------------------------------------------------------------
+# The spool lease: cross-process ownership of one spool namespace
+# ---------------------------------------------------------------------------
+
+
+class _FakePosixLocking:
+    """Stands in for the POSIX locking module the lease meets on a non-Windows host."""
+
+    LOCK_EX = 2
+    LOCK_NB = 4
+
+    def __init__(self):
+        self.flock_calls = []
+
+    def flock(self, fileno, flags):
+        self.flock_calls.append((fileno, flags))
+
+
+def test_a_posix_spool_lease_locks_its_owner_file_without_blocking(tmp_path, monkeypatch):
+    """On a POSIX host the lock is an exclusive, non-blocking flock on the owner file."""
+    fake_fcntl = _FakePosixLocking()
+    monkeypatch.setattr(os, "name", "posix")
+    monkeypatch.setitem(sys.modules, "fcntl", fake_fcntl)
+    namespace = tmp_path / "spool"
+    namespace.mkdir()
+
+    lease = SpoolLease(namespace)
+    try:
+        [call] = fake_fcntl.flock_calls
+        assert call[1] == fake_fcntl.LOCK_EX | fake_fcntl.LOCK_NB, "non-blocking exclusive lock"
+    finally:
+        lease.close()
+
+
+def test_a_spool_lease_failure_that_is_not_contention_is_reraised(tmp_path, monkeypatch):
+    """Only lock contention means 'already owned'; any other OS error keeps its own meaning."""
+    fake_msvcrt = SimpleNamespace(
+        locking=MagicMock(side_effect=OSError(errno.EBADF, "bad file descriptor")), LK_NBLCK=2)
+    monkeypatch.setattr(os, "name", "nt")
+    monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
+    namespace = tmp_path / "spool"
+    namespace.mkdir()
+
+    with pytest.raises(OSError) as raised:
+        SpoolLease(namespace)
+
+    assert raised.value.errno == errno.EBADF, "not contention, so not a SpoolInUseError"
+    assert not isinstance(raised.value, SpoolInUseError)
+
+
+# ---------------------------------------------------------------------------
+# Loading a batch: what the sender reads back from the spool
+# ---------------------------------------------------------------------------
+
+
+def test_a_batch_skips_an_event_file_that_vanishes_while_it_is_read(tmp_path, monkeypatch):
+    """A file lost between listing and reading costs itself, not the batch."""
+    folder = tmp_path / "run"
+    folder.mkdir()
+    first, second = folder / "0000000000000001.json", folder / "0000000000000002.json"
+    for path in (first, second):
+        path.write_text(json.dumps({"subject": "run", "seq": path.stem}), encoding="utf-8")
+    real_read_bytes = Path.read_bytes
+
+    def vanishing(self):
+        if self == second:
+            raise FileNotFoundError(str(self))
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", vanishing)
+
+    batch = _Batch.load(folder)
+
+    assert batch.paths == [first]
+    assert batch.execution_id == "run"
+
+
+def test_a_batch_never_exceeds_the_centers_byte_limit(tmp_path):
+    """The oldest events ride first; an event past the 900 KiB cap waits for a batch of its own."""
+    folder = tmp_path / "run"
+    folder.mkdir()
+    first = folder / "0000000000000001.json"
+    first.write_text(json.dumps({"subject": "run", "seq": "1"}), encoding="utf-8")
+    second = folder / "0000000000000002.json"
+    second.write_text(json.dumps({"subject": "run", "seq": "2", "blob": "x" * 1_048_000}),
+                      encoding="utf-8")
+
+    batch = _Batch.load(folder)
+
+    assert batch.paths == [first], "the oversized event is left out of this batch"
+    assert batch.execution_id == "run"
+
+
+# ---------------------------------------------------------------------------
+# Reporter construction: configuration is validated before threads exist
+# ---------------------------------------------------------------------------
+
+
+def test_an_insecure_remote_endpoint_is_refused(tmp_path):
+    """Reporting events carries credentials: only localhost may stay on plain HTTP."""
+    with pytest.raises(ValueError, match="HTTPS outside localhost"):
+        ExecutionReporter("http://center.example.com/api/v1/execution-events", "token", SOURCE, tmp_path)
+
+
+def test_a_reporter_that_cannot_even_size_its_spool_leaves_it_free(tmp_path, monkeypatch):
+    """A failed startup releases the spool lease, so the host can retry reporting."""
+    real_glob = Path.glob
+
+    def unreadable(self, pattern):
+        raise OSError("spool unreadable")
+
+    monkeypatch.setattr(Path, "glob", unreadable)
+    with pytest.raises(OSError, match="spool unreadable"):
+        ExecutionReporter(ENDPOINT, "token", SOURCE, tmp_path)
+    monkeypatch.setattr(Path, "glob", real_glob)
+
+    retry = ExecutionReporter(ENDPOINT, "token", SOURCE, tmp_path)
+    assert retry.close(), "the spool can be owned again after the failed startup"
+
+
+def test_a_content_failure_degrades_the_record_but_not_the_delivery(tmp_path, monkeypatch):
+    """Content capture is best-effort: a failing assembly ships the event without it."""
+    reporter, run, received = _sent_events(tmp_path, monkeypatch, capture=ContentCapture.all())
+    try:
+        run.observe("task_request", {"step": "diagnose", "subtask_index": 0, "task_id": "task-1"})
+        run.emit("task.progressed", {"step_ref": "s0", "task_id": "task-1"},
+                 content=lambda: 1 / 0)  # a defect in the content assembly
+        run.finish("succeeded")
+        assert reporter.await_delivery(run.execution_id, 5)
+    finally:
+        assert reporter.close()
+
+    progressed = [event for event in received if event["type"] == PREFIX + "task.progressed.v1"]
+    assert progressed and "summary" not in progressed[0]["data"], \
+        "the event still ships, without the content that failed"
+    finished = next(event for event in received if event["type"] == PREFIX + "execution.finished.v1")
+    assert finished["data"]["capture_status"] == "degraded", "the run says its record is incomplete"
+
+
+def test_new_events_for_a_rejected_run_are_not_resurrected(tmp_path, monkeypatch):
+    """A run the center rejected stays rejected: later events for it are dropped, not sent."""
+    reporter = _reporter(tmp_path, monkeypatch,
+                         lambda request: _ack(_batch(request), _batch(request)[-1]["seq"]))
+    execution_id = str(uuid4())
+    (reporter._quarantined / execution_id).mkdir(parents=True)
+    try:
+        run = reporter.begin(_steps_workflow(), execution_id)
+        run.finish("succeeded")
+    finally:
+        assert reporter.close()
+
+    assert not (reporter._spool / execution_id).exists(), \
+        "no event of a rejected run re-enters the outbox"
+    assert not list((reporter._quarantined / execution_id).glob("*.json")), \
+        "its events stay as they were set aside"
+
+
+def test_lifecycle_events_that_cannot_persist_mark_the_run_undelivered(tmp_path, monkeypatch):
+    """A disk that refuses a run's start and end must not let the run look delivered."""
+    reporter = _reporter(tmp_path, monkeypatch,
+                         lambda request: _ack(_batch(request), _batch(request)[-1]["seq"]))
+    reporter._max_spool_bytes = 1  # tiny quota, so the test does not have to write 256 MiB
+    run_id = str(uuid4())
+    try:
+        run = reporter.begin(_steps_workflow(), run_id)
+        run.finish("succeeded")
+        assert not reporter.await_delivery(run_id, 5), "an unpersistable run is not delivered"
+    finally:
+        assert reporter.close()
+
+
+def test_an_empty_run_folder_costs_no_request(tmp_path, monkeypatch):
+    """A folder created before its first event landed is nothing to send: no post, no backoff."""
+    posts = []
+
+    def center(request):
+        posts.append(1)
+        return _ack(_batch(request), _batch(request)[-1]["seq"])
+
+    reporter = _reporter(tmp_path, monkeypatch, center)
+    folder = reporter._spool / str(uuid4())
+    folder.mkdir()
+    try:
+        assert reporter._send_batch(httpx.Client(), folder) is None
+    finally:
+        assert reporter.close()
+
+    assert not posts, "an empty folder never reaches the center"
+
+
+def test_the_delivery_memory_keeps_only_the_most_recent_runs(tmp_path, monkeypatch):
+    """Delivery results of old runs give way: the map cannot grow with the host's uptime."""
+    reporter = _reporter(tmp_path, monkeypatch,
+                         lambda request: _ack(_batch(request), _batch(request)[-1]["seq"]))
+    try:
+        for index in range(2049):
+            reporter._mark_delivery(f"run-{index}", True)
+    finally:
+        assert reporter.close()
+
+    assert reporter._completed.get("run-0") is None, "the oldest run's result is dropped"
+    assert reporter._completed["run-2048"] is True
+    assert len(reporter._completed) == 2048
+
+
+def test_a_run_without_a_psop_revision_is_not_reported(tmp_path, monkeypatch):
+    """A PSOP the center did not revise cannot be attributed: reporting is skipped for the run."""
+    reporter = _reporter(tmp_path, monkeypatch,
+                         lambda request: _ack(_batch(request), _batch(request)[-1]["seq"]))
+    try:
+        assert reporter.begin(SimpleNamespace(id="x", revision=None, steps=[]), str(uuid4())) is None
+        assert reporter.begin(SimpleNamespace(id="x", revision="z" * 64, steps=[]), str(uuid4())) is None
+    finally:
+        assert reporter.close()
+
+
+def test_a_run_with_an_unusable_execution_id_is_not_reported(tmp_path, monkeypatch):
+    """The center keys runs by canonical UUIDv4: anything else cannot open a run."""
+    from uuid import uuid1
+
+    reporter = _reporter(tmp_path, monkeypatch,
+                         lambda request: _ack(_batch(request), _batch(request)[-1]["seq"]))
+    workflow = SimpleNamespace(id="x", revision="a" * 64, steps=[])
+    try:
+        assert reporter.begin(workflow, None) is None, "not a string at all"
+        assert reporter.begin(workflow, "not-a-uuid") is None, "not a UUID"
+        assert reporter.begin(workflow, str(uuid1())) is None, "a UUID, but not version 4"
+        assert reporter.begin(workflow, uuid4().hex) is None, "the canonical form is required"
+    finally:
+        assert reporter.close()
+
+
+def test_a_terminal_event_is_kept_until_the_center_confirms_the_whole_prefix(tmp_path, monkeypatch):
+    """The run's end is the center's stable anchor: it is acknowledged only with its full prefix."""
+    execution_id = str(uuid4())
+    partial = {"execution_id": execution_id, "accepted": 1, "duplicates": 0,
+               "contiguous_through": 4, "missing_ranges": []}
+
+    def center(request):
+        events = _batch(request)
+        if events[0]["subject"] == execution_id:
+            return httpx.Response(200, json=partial)
+        return _ack(events, events[-1]["seq"])
+
+    reporter = _reporter(tmp_path, monkeypatch, center)
+    try:
+        folder = reporter._spool / execution_id
+        folder.mkdir()
+        terminal = {"specversion": "1.0", "id": "end", "source": SOURCE,
+                    "type": PREFIX + "execution.finished.v1", "subject": execution_id,
+                    "seq": "5", "datacontenttype": "application/json",
+                    "data": {"outcome": "succeeded"}}
+        path = folder / f"{int(terminal['seq']):016d}.json"
+        path.write_text(json.dumps(terminal), encoding="utf-8")
+
+        delay = reporter._accept(folder, _Batch([terminal], [path]), dict(partial))
+
+        assert delay == 1, "the sender retries while the prefix is incomplete"
+        assert path.exists(), "the terminal event stays spooled until its prefix is confirmed"
+        assert execution_id not in reporter._completed
+    finally:
+        assert reporter.close()
+
+
+# ---------------------------------------------------------------------------
+# Sender resilience: one damaged batch never costs the reporting thread
+# ---------------------------------------------------------------------------
+
+
+def test_a_corrupted_spool_file_costs_one_batch_not_the_sender(tmp_path, monkeypatch):
+    """A damaged event on disk is one failed batch: the sender logs it and keeps working."""
+    from loguru import logger
+
+    received = []
+    run_id = str(uuid4())
+
+    def center(request):
+        received.extend(_batch(request))
+        return _ack(_batch(request), _batch(request)[-1]["seq"])
+
+    messages = []
+    sink = logger.add(messages.append, format="{message}")
+    reporter = _reporter(tmp_path, monkeypatch, center)
+    folder = reporter._spool / run_id
+    folder.mkdir()
+    damaged = folder / "0000000000000001.json"
+    damaged.write_text("{not json", encoding="utf-8")
+    try:
+        assert _wait_for(lambda: any("temporarily unavailable" in m for m in messages), 5), \
+            "the damaged file is reported, not swallowed"
+        repaired = {"specversion": "1.0", "id": "end", "source": SOURCE,
+                    "type": PREFIX + "execution.finished.v1", "subject": run_id,
+                    "seq": "1", "datacontenttype": "application/json",
+                    "data": {"outcome": "succeeded"}}
+        damaged.write_text(json.dumps(repaired), encoding="utf-8")
+        assert reporter.await_delivery(run_id, 10), "the sender survived and delivered the repair"
+    finally:
+        logger.remove(sink)
+        reporter.close()
+
+    assert received and received[0]["subject"] == run_id
+
+
+def test_a_vanished_spool_directory_is_reported_and_never_stops_the_sender(tmp_path, monkeypatch):
+    """The spool disappearing under the sender is degraded service, not a dead thread."""
+    from loguru import logger
+
+    messages = []
+    sink = logger.add(messages.append, format="{message}")
+
+    def center(request):
+        return _ack(_batch(request), _batch(request)[-1]["seq"])
+
+    reporter = _reporter(tmp_path, monkeypatch, center)
+    try:
+        monkeypatch.setattr(reporter, "_spool", tmp_path / "vanished")
+        assert _wait_for(lambda: any("spool is unavailable" in m for m in messages), 5), \
+            "the vanished spool is reported, not swallowed"
+    finally:
+        logger.remove(sink)
+        assert reporter.close()
+
+
+def test_a_batch_that_never_reaches_the_center_is_kept_and_retried(tmp_path, monkeypatch):
+    """A connection failure is not a refusal: the batch stays spooled and is sent again."""
+    attempts = []
+
+    def center(request):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise httpx.ConnectError("center unreachable")
+        events = _batch(request)
+        return _ack(events, events[-1]["seq"])
+
+    reporter = _reporter(tmp_path, monkeypatch, center)
+    run_id = str(uuid4())
+    try:
+        _run(reporter, run_id).finish("succeeded")
+        assert reporter.await_delivery(run_id, 10), "the batch was retried and delivered"
+    finally:
+        assert reporter.close()
+
+    assert len(attempts) >= 2, "the batch was retried after the connection failed"
+
+
+# ---------------------------------------------------------------------------
+# Declared gaps: a malformed event is replaced instead of blocking its run
+# ---------------------------------------------------------------------------
+
+
+def test_a_rejected_event_is_replaced_by_a_declared_gap_and_the_run_still_completes(
+        tmp_path, monkeypatch):
+    """One malformed event must not cost the run: the sender declares a gap and moves on."""
+    attempts = []
+    gap_reached = Event()
+
+    def center(request):
+        events = _batch(request)
+        attempts.append(events)
+        # Whatever else has been written, the malformed event is always the batch's second.
+        if any(event["type"] == PREFIX + "task.started.v1" for event in events):
+            return httpx.Response(413, json={"code": "EVENT_TOO_LARGE", "event_index": 1})
+        if any(event["type"] == PREFIX + "execution.gap.declared.v1" for event in events):
+            gap_reached.set()
+        return _ack(events, events[-1]["seq"])
+
+    reporter = _reporter(tmp_path, monkeypatch, center)
+    run = reporter.begin(_steps_workflow(), str(uuid4()))
+    try:
+        identity = {"step": "diagnose", "subtask_index": 0, "task_id": "task-1", "agent": "A"}
+        run.observe("task_request", identity)
+        run.observe("task_response", {
+            **identity, "status": "success", "outputs": [{"conclusion": "fault"}]})
+        run.finish("succeeded")
+        assert gap_reached.wait(5), "the sender replaced the rejected event and sent the gap"
+        assert reporter.await_delivery(run.execution_id, 5), "the rest of the run still gets through"
+    finally:
+        assert reporter.close()
+
+    gap = next(event for attempt in attempts for event in attempt
+               if event["type"] == PREFIX + "execution.gap.declared.v1")
+    assert gap["data"] == {"reason_code": "permanent_rejection"}
+    assert gap["seq"] == "2", "the gap takes the rejected event's place in the sequence"
+    sent_rejected = sum(1 for attempt in attempts for event in attempt
+                        if event["type"] == PREFIX + "task.started.v1")
+    assert sent_rejected == 1, "the malformed event is replaced, never retried"
+
+
+def test_a_gap_never_replaces_a_lifecycle_event_or_a_nonexistent_index(tmp_path, monkeypatch):
+    """Only an ordinary event inside the batch can be replaced by a gap declaration."""
+    reporter = _reporter(tmp_path, monkeypatch,
+                         lambda request: _ack(_batch(request), _batch(request)[-1]["seq"]))
+    started = {"specversion": "1.0", "id": "start", "source": SOURCE,
+               "type": PREFIX + "execution.started.v1", "subject": str(uuid4()),
+               "seq": "1", "datacontenttype": "application/json", "data": {}}
+    batch = _Batch([started], [])
+    try:
+        assert reporter._declare_gap(tmp_path / "nowhere", batch, {"event_index": "0"}) is False
+        assert reporter._declare_gap(tmp_path / "nowhere", batch, {"event_index": 0}) is False
+    finally:
+        assert reporter.close()
+
+
+# ---------------------------------------------------------------------------
+# One run's translation: a broken event costs its own report, never the run
+# ---------------------------------------------------------------------------
+
+
+def test_an_event_the_run_cannot_translate_degrades_the_run_but_not_its_delivery(
+        tmp_path, monkeypatch):
+    """A broken event marks the run degraded and the run goes on, saying so at its end."""
+    reporter, run, received = _sent_events(tmp_path, monkeypatch)
+    try:
+        run.observe("task_request", None)  # an event carrying nothing the run can read
+        assert run.degraded, "the broken event is reported as degradation, not lost silently"
+        run.observe("task_request", {"step": "diagnose", "subtask_index": 0, "task_id": "task-1"})
+        run.finish("succeeded")
+        assert reporter.await_delivery(run.execution_id, 5)
+    finally:
+        assert reporter.close()
+
+    kinds = [event["type"] for event in received]
+    assert PREFIX + "task.started.v1" in kinds, "the run translated the next event normally"
+    finished = next(event for event in received if event["type"] == PREFIX + "execution.finished.v1")
+    assert finished["data"]["capture_status"] == "degraded"
+
+
+def test_a_negotiation_phase_is_reported_as_progress_without_content(tmp_path, monkeypatch):
+    """A phase label is progress even when capture is off: what happened, not what was said."""
+    reporter, run, received = _sent_events(tmp_path, monkeypatch)
+    try:
+        run.observe("task_request", {"step": "diagnose", "subtask_index": 0, "task_id": "task-1",
+                                     "agent": "A"})
+        run.observe("negotiation_request", {"agent": "A", "task_id": "task-1"})
+        run.finish("succeeded")
+        assert reporter.await_delivery(run.execution_id, 5)
+    finally:
+        assert reporter.close()
+
+    progressed = [event for event in received if event["type"] == PREFIX + "task.progressed.v1"]
+    assert [event["data"]["interaction"] for event in progressed] == [
+        {"kind": "negotiation", "phase": "requested"}]
+    assert all("summary" not in event["data"] and "input_summary" not in event["data"]
+               for event in progressed), "status-only capture reports no content"
+
+
+def test_a_talkative_agent_stops_being_remembered_once_its_budget_is_spent(tmp_path, monkeypatch):
+    """One task's stored answers stop at its character budget: an agent cannot grow the run."""
+    reporter, run, received = _sent_events(tmp_path, monkeypatch, capture=ContentCapture(50))
+    try:
+        identity = {"step": "diagnose", "subtask_index": 0, "task_id": "task-1", "agent": "A"}
+        run.observe("task_request", identity)
+        run.observe("agent_status_update", {"agent": "A", "text": "x" * 60})  # fills the budget
+        run.observe("agent_status_update", {"agent": "A", "text": "y" * 60})  # past the budget
+        run.observe("task_response", {**identity, "status": "success"})
+        run.finish("succeeded")
+        assert reporter.await_delivery(run.execution_id, 5)
+    finally:
+        assert reporter.close()
+
+    finished = next(event for event in received if event["type"] == PREFIX + "task.finished.v1")
+    summary = finished["data"]["result"]["summary"]
+    assert "xxx" in summary, "the first answer, within the budget, is kept"
+    assert "yyy" not in summary, "a later answer is dropped once the budget is spent"
+
+
+def test_a_failed_task_reports_its_error_details_in_the_summary(tmp_path, monkeypatch):
+    """What an operator reads about a failure names the error and its code."""
+    reporter, run, received = _sent_events(tmp_path, monkeypatch, capture=ContentCapture.all())
+    try:
+        identity = {"step": "diagnose", "subtask_index": 0, "task_id": "task-1", "agent": "A"}
+        run.observe("task_request", identity)
+        run.observe("task_response", {**identity, "status": "failed",
+                                      "error": "port LOS", "errorCode": "E-4001"})
+        run.finish("succeeded")
+        assert reporter.await_delivery(run.execution_id, 5)
+    finally:
+        assert reporter.close()
+
+    finished = next(event for event in received if event["type"] == PREFIX + "task.finished.v1")
+    assert finished["data"]["outcome"] == "failed"
+    summary = finished["data"]["result"]["summary"]
+    assert "error: port LOS" in summary and "errorCode: E-4001" in summary
+
+
+# ---------------------------------------------------------------------------
+# Session lifecycle and the credential contract
+# ---------------------------------------------------------------------------
+
+
+def test_a_closed_session_reports_nothing_and_closes_idempotently(tmp_path):
+    """A closed session stops reporting for good, and closing it again is a safe no-op."""
+    base = ENDPOINT.rsplit("/api/v1/", 1)[0]
+    reporting = CenterExecutionReporting(base, "token-value", spool=tmp_path)
+    reporting.close()
+
+    assert reporting.for_psop(_reporting_identity()) is None
+    reporting.close()
+    assert not reporting.is_enabled()
+
+
+def test_the_base_credential_declares_what_a_sender_may_ask_and_never_answers():
+    """The sender's contract: headers for the next batch, and a word on a refusal."""
+    credential = _Credential()
+
+    with pytest.raises(NotImplementedError):
+        credential.headers()
+    with pytest.raises(NotImplementedError):
+        credential.refused({})
+
+
+def test_a_provider_without_a_host_loop_is_refused():
+    """An async provider can only answer on the host's loop; a sender thread has none."""
+    with pytest.raises(RuntimeError, match="needs the host's event loop"):
+        _on_host_loop(_any_request, None)
+
+
+def test_an_auth_request_that_outlives_its_budget_is_cancelled(monkeypatch):
+    """A stalled provider is cancelled, and the failure is named, not leaked."""
+
+    class StalledFuture:
+        def __init__(self):
+            self.cancelled = False
+
+        def result(self, timeout):
+            raise FuturesTimeout()
+
+        def cancel(self):
+            self.cancelled = True
+
+    future = StalledFuture()
+    monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", lambda request, loop: future)
+    loop = asyncio.new_event_loop()
+    try:
+        with pytest.raises(RuntimeError, match="timed out asking its auth provider"):
+            _on_host_loop(_any_request, loop)
+    finally:
+        loop.close()
+
+    assert future.cancelled, "the stalled request does not outlive the ask"
+
+
+def test_a_provider_that_fails_while_dropping_a_refusal_fails_the_batch_clearly():
+    """A provider's own error is re-named: the credential layer must not leak its exception."""
+
+    class BrokenAuth:
+        def invalidate(self, endpoint, headers):
+            raise ValueError("provider broke")
+
+    credential = _ProviderCredential(BrokenAuth(), ENDPOINT, None)
+
+    with pytest.raises(RuntimeError, match="could not refresh its credentials"):
+        credential.refused({"Authorization": "Bearer refused"})
